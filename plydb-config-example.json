@@ -1,0 +1,99 @@
+{
+  "databases": {
+    "player_stats": {
+      "metadata": {
+        "name": "Player Statistics (Traditional Box Scores)",
+        "description": "Game-by-game traditional box scores for every player in NBA history. One row per player per game. Key columns: personId (player key), gameId, gameDate, playerteamId, win (1/0), home (1/0), numMinutes, points, assists, reboundsTotal, reboundsOffensive, reboundsDefensive, steals, blocks, turnovers, foulsPersonal, plusMinusPoints, fieldGoalsMade/Attempted/Percentage, threePointersMade/Attempted/Percentage, freeThrowsMade/Attempted/Percentage, startingPosition, comment (injury notes), gameType. Covers 1947–present."
+      },
+      "type": "file",
+      "path": "data/kaggle-nba/PlayerStatistics.csv",
+      "format": "csv"
+    },
+    "team_stats": {
+      "metadata": {
+        "name": "Team Statistics (Traditional Box Scores)",
+        "description": "Team-level traditional box scores for every game in NBA history. One row per team per game. Key columns: teamId, gameId, gameDate, teamScore, opponentScore, win (1/0), home (1/0), plus traditional stats. Also includes situational: q1Points–q4Points, ot1Points, ot2Points, benchPoints, biggestLead, biggestScoringRun, pointsFastBreak, pointsInThePaint, pointsSecondChance, seasonWins, seasonLosses."
+      },
+      "type": "file",
+      "path": "data/kaggle-nba/TeamStatistics.csv",
+      "format": "csv"
+    },
+    "player_stats_ext": {
+      "metadata": {
+        "name": "Player Statistics Extended (Advanced Box Scores)",
+        "description": "Advanced game-by-game stats per player since ~1996. A superset of player_stats — every row extends the corresponding player_stats row with 100+ additional columns: offensiveRating, defensiveRating, netRating, trueShootingPercentage, usagePercentage, pace, playerImpactEstimate, assistPercentage, offensiveReboundPercentage, defensiveReboundPercentage, effectiveFieldGoalPercentage, possessions, pointsInPaint, pointsFastBreak, and many more. Join on personId + gameId."
+      },
+      "type": "file",
+      "path": "data/kaggle-nba/PlayerStatisticsExtended.csv",
+      "format": "csv"
+    },
+    "team_stats_ext": {
+      "metadata": {
+        "name": "Team Statistics Extended (Advanced Box Scores)",
+        "description": "Advanced team-level box scores since ~1996. Superset of team_stats. Adds: offensiveRating, defensiveRating, netRating, pace, effectiveFieldGoalPercentage, trueShootingPercentage, offensiveReboundPercentage, defensiveReboundPercentage, assistPercentage, teamTurnoverPercentage, freeThrowAttemptRate, possessions, and opponent-mirrored versions (opponentEffectiveFieldGoalPercentage, opponentTurnoverPercentage, opponentOffensiveReboundPercentage, opponentFreeThrowAttemptRate)."
+      },
+      "type": "file",
+      "path": "data/kaggle-nba/TeamStatisticsExtended.csv",
+      "format": "csv"
+    },
+    "pbp": {
+      "metadata": {
+        "name": "Play-by-Play",
+        "description": "Play-by-play detail for nearly every game since 1996 (18.7M rows). One row per event. Key columns: gameId, period, periodType (REGULAR/OVERTIME), clock (ISO 8601 e.g. PT11M23.00S), actionType (2pt, 3pt, Free Throw, Rebound, Turnover, Foul, Substitution, Timeout, block, steal, etc.), description, personId (actor), teamTricode, scoreHome, scoreAway, shotResult (Made/Missed), shotDistance, shotValue (2 or 3), isFieldGoal, x/y (shot coordinates), assistPersonId, blockPersonId, stealPersonId."
+      },
+      "type": "file",
+      "path": "data/kaggle-nba/PlayByPlay.parquet",
+      "format": "parquet"
+    },
+    "games": {
+      "metadata": {
+        "name": "Games",
+        "description": "One row per game. Key columns: gameId, gameDate, hometeamId, awayteamId, homeScore, awayScore, winner (teamId of winning team), gameType (Regular Season / Playoffs / Play-in Tournament / All-Star Game / Preseason / Emirates NBA Cup), arenaName, arenaCity, attendance, officials. Covers 1946–present (73,000+ games). Primary join table for game-level metadata."
+      },
+      "type": "file",
+      "path": "data/kaggle-nba/Games.csv",
+      "format": "csv"
+    },
+    "schedule_24_25": {
+      "metadata": {
+        "name": "League Schedule 2024–25",
+        "description": "Full 2024-25 NBA season schedule. One row per game. Includes game ID, date, home/away team abbreviations, arena, city, tip-off time, and broadcast info."
+      },
+      "type": "file",
+      "path": "data/kaggle-nba/LeagueSchedule24_25.csv",
+      "format": "csv"
+    },
+    "schedule_25_26": {
+      "metadata": {
+        "name": "League Schedule 2025–26",
+        "description": "Full 2025-26 NBA season schedule. One row per game. Includes game ID, date, home/away team abbreviations, arena, city, tip-off time, and broadcast info."
+      },
+      "type": "file",
+      "path": "data/kaggle-nba/LeagueSchedule25_26.csv",
+      "format": "csv"
+    },
+    "players": {
+      "metadata": {
+        "name": "Players",
+        "description": "Biographical info for nearly every NBA player. One row per player. Key columns: personId (primary key, joins to player_stats/pbp), firstName, lastName, birthDate, heightInches (total inches, e.g. 82 = 6'10\"), bodyWeightLbs, guard/forward/center (1/0 position flags), jersey, school, country, draftYear, draftRound, draftNumber (overall pick), fromYear, toYear (career span)."
+      },
+      "type": "file",
+      "path": "data/kaggle-nba/Players.csv",
+      "format": "csv"
+    },
+    "team_histories": {
+      "metadata": {
+        "name": "Team Histories",
+        "description": "Historical record of every NBA franchise identity. One row per team name/city era. Key columns: teamId (stable across all name changes), teamCity, teamName, teamAbbrev (may have trailing spaces — use TRIM()), seasonFounded, seasonActiveTill (2100 = currently active), league (BAA pre-1950, then NBA). Essential for resolving historical team names. Join teamId to player_stats.playerteamId, team_stats.teamId, games.hometeamId/awayteamId."
+      },
+      "type": "file",
+      "path": "data/kaggle-nba/TeamHistories.csv",
+      "format": "csv"
+    }
+  },
+  "semantic_context": {
+    "overlays": [
+      "plydb-overlay.yaml"
+    ]
+  }
+}

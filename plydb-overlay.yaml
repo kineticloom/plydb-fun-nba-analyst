@@ -1,0 +1,1782 @@
+# yaml-language-server: $schema=.claude/skills/plydb/references/OSI/core-spec/osi-schema.json
+
+# Semantic overlay for the Kaggle NBA historical dataset.
+# Source: https://www.kaggle.com/datasets/eoinamoore/historical-nba-data-and-player-box-scores
+
+version: "1.0"
+
+semantic_model:
+  - name: nba_kaggle
+    description: >
+      Historical NBA data sourced from nba.com via Kaggle. Covers every game
+      from 1946 to the present: traditional and advanced player/team box scores,
+      play-by-play, game results, rosters, and franchise history. The primary
+      temporal filter is gameType = 'Regular Season'. The primary player join
+      key is personId; the primary team join key is teamId.
+
+    ai_context:
+      instructions: >
+        GAME TYPE FILTERING: Use gameType = 'Regular Season' for regular-season
+        analysis. Other values: 'Playoffs', 'Play-in Tournament', 'All-Star
+        Game', 'Preseason', 'Emirates NBA Cup'. Always filter gameType unless
+        the question explicitly spans multiple game types.
+
+        SEASON YEAR: There is no dedicated season column. Derive the NBA season
+        from gameDate: the 2024-25 season runs roughly October 2024 through
+        June 2025. Use DATE_TRUNC or EXTRACT(YEAR FROM gameDate) with an
+        offset — e.g. EXTRACT(YEAR FROM gameDate - INTERVAL '5 months') gives
+        the season start year (July cutoff).
+
+        PLAYER IDENTITY: personId is the primary player key. It is consistent
+        across player_stats, player_stats_ext, pbp, and players. Use
+        firstName || ' ' || lastName for full names in player_stats and
+        player_stats_ext (no single full-name column). In pbp use playerFullName
+        or playerName.
+
+        WIN/HOME FLAGS: win and home in player_stats, player_stats_ext,
+        team_stats, and team_stats_ext are integers: 1 = yes, 0 = no.
+
+        TEAM IDENTITY: teamId is a stable franchise identifier that persists
+        across name changes and relocations. team_histories maps teamId to the
+        team name/city active during each era. For current team name, filter
+        WHERE seasonActiveTill = 2100. teamAbbrev in team_histories has
+        trailing spaces — always use TRIM(teamAbbrev).
+
+        PLAYER STATS vs PLAYER STATS EXT: player_stats_ext is a strict
+        superset of player_stats. For traditional stats (points, rebounds,
+        assists, etc.) use player_stats (faster, covers all history). For
+        advanced metrics (offensiveRating, trueShootingPercentage, etc.) use
+        player_stats_ext, which covers ~1996 onward. Join on (personId, gameId)
+        when combining both tables.
+
+        ADVANCED METRICS — ESTIMATED vs OFFICIAL: player_stats_ext and
+        team_stats_ext contain both estimatedOffensiveRating and
+        offensiveRating (and similarly for defensive and net ratings). The
+        estimated versions use publicly reconstructed possession counts and
+        are available for more rows; the official versions match nba.com.
+        Prefer offensiveRating/defensiveRating/netRating for analysis when
+        non-null; fall back to estimated versions for broader coverage.
+
+        PLAY-BY-PLAY ACTION TYPES: actionType in pbp has two encodings — newer
+        data uses short lowercase strings ('2pt', '3pt', 'freethrow', 'rebound',
+        'turnover', 'foul', 'block', 'steal', 'substitution', 'timeout',
+        'violation', 'jumpball', 'period', 'game'); older data uses title-case
+        with trailing spaces ('Made Shot ', 'Missed Shot ', 'Free Throw ',
+        'Rebound ', etc.). Use TRIM(LOWER(actionType)) to normalize. For
+        shot events, isFieldGoal = TRUE is more reliable than filtering on
+        actionType.
+
+        PLAY-BY-PLAY GAME CLOCK: clock is in ISO 8601 duration format,
+        e.g. 'PT11M23.00S'. Parse minutes and seconds using string functions
+        or REGEXP_EXTRACT. period 1-4 = regulation; period 5+ = overtime.
+        periodType = 'REGULAR' for regulation periods, 'OVERTIME' for OT.
+
+        GAMES TABLE — WINNER: games.winner is the teamId (integer) of the
+        winning team, not a string like 'home' or 'away'. Join to
+        team_histories.teamId to get the winner's name.
+
+        PLAYER HEIGHT: players.heightInches is in total inches.
+        To convert: heightInches / 12 = feet (integer part), heightInches % 12
+        = remaining inches. E.g. 82 inches = 6 feet 10 inches.
+
+        PLAYER POSITION: The players table uses three separate boolean flag
+        columns — guard, forward, center (each 1 or 0) — rather than a single
+        position string. A player may have multiple flags set (e.g. guard-forward).
+
+        SCHEDULE TABLES: schedule_24_25 uses hometeamId/awayteamId (lowercase
+        't') while schedule_25_26 uses homeTeamId/awayTeamId (uppercase 'T').
+        These reference team_histories.teamId. Neither schedule table has
+        scores — join to games on gameId for results.
+
+        TEAM STATS SITUATIONAL COLUMNS: q1Points, q2Points, q3Points, q4Points,
+        ot1Points, ot2Points are scoring by period. benchPoints = points scored
+        by bench players. biggestLead and biggestScoringRun are peak game
+        values. seasonWins and seasonLosses reflect the team's cumulative
+        record at the time of the game.
+
+      examples:
+        - "Which players have improved their true shooting percentage the most over the last five seasons?"
+        - "Do teams that play at a faster pace win more games in the playoffs?"
+        - "Who has scored the most fourth-quarter points in close games this season?"
+        - "Which franchise players have spent their entire career with one team?"
+        - "How has the three-point attempt rate changed decade by decade since 1980?"
+        - "Which teams have the best net rating at home vs. on the road?"
+        - "Who are the most efficient high-usage scorers since 2015?"
+        - "Which draft classes produced the most career points in the NBA?"
+
+    datasets:
+
+      # -----------------------------------------------------------------------
+      - name: player_stats
+        source: player_stats.default.player_stats
+        primary_key: [personId, gameId]
+        description: >
+          Traditional game-by-game box scores for every NBA player since 1947.
+          One row per player per game. The foundation for per-game scoring,
+          rebounding, and assists analysis across all of NBA history.
+        ai_context:
+          synonyms:
+            - "player box scores"
+            - "player game log"
+            - "traditional stats"
+            - "per game stats"
+          instructions: >
+            personId joins to players.personId and player_stats_ext.personId.
+            gameId joins to games.gameId. playerteamId joins to
+            team_histories.teamId. Use firstName || ' ' || lastName for the
+            full player name. numMinutes is a DOUBLE (can be fractional).
+            startingPosition is the position played that game (e.g. 'G', 'F',
+            'C'); NULL means the player did not start. comment contains injury
+            or roster notes (e.g. 'DNP - Coach Decision', 'NWT - Illness').
+            For advanced metrics use player_stats_ext instead.
+
+        fields:
+          - name: personId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: personId
+            description: Primary player identifier. Joins to players.personId and player_stats_ext.personId.
+            ai_context:
+              synonyms: ["player id", "player key"]
+
+          - name: gameId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: gameId
+            description: Game identifier. Joins to games.gameId, team_stats.gameId, pbp.gameId.
+            ai_context:
+              synonyms: ["game id", "game key"]
+
+          - name: gameDate
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: gameDate
+            description: Date of the game. Use this for season filtering (no dedicated season column).
+            dimension:
+              is_time: true
+            ai_context:
+              synonyms: ["date", "game date", "season"]
+
+          - name: gameType
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: gameType
+            description: >
+              Type of game. Values: 'Regular Season', 'Playoffs', 'Play-in
+              Tournament', 'All-Star Game', 'Preseason', 'Emirates NBA Cup'.
+              Always filter WHERE gameType = 'Regular Season' unless specified.
+            ai_context:
+              synonyms: ["regular season", "playoffs", "postseason", "game category"]
+
+          - name: win
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: win
+            description: "1 if the player's team won, 0 if they lost."
+            ai_context:
+              synonyms: ["won", "victory", "win/loss", "outcome"]
+
+          - name: home
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: home
+            description: 1 if the player's team was the home team, 0 if away.
+            ai_context:
+              synonyms: ["home game", "home court", "away game"]
+
+          - name: numMinutes
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: numMinutes
+            description: Minutes played (DOUBLE, fractional). NULL or 0 for DNP.
+            ai_context:
+              synonyms: ["minutes", "MIN", "playing time", "minutes played"]
+
+          - name: points
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: points
+            description: Points scored.
+            ai_context:
+              synonyms: ["PTS", "scoring", "points scored"]
+
+          - name: assists
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: assists
+            description: Assists.
+            ai_context:
+              synonyms: ["AST", "dimes"]
+
+          - name: reboundsTotal
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: reboundsTotal
+            description: Total rebounds (offensive + defensive).
+            ai_context:
+              synonyms: ["REB", "rebounds", "boards"]
+
+          - name: reboundsOffensive
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: reboundsOffensive
+            description: Offensive rebounds.
+            ai_context:
+              synonyms: ["OREB", "offensive boards"]
+
+          - name: reboundsDefensive
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: reboundsDefensive
+            description: Defensive rebounds.
+            ai_context:
+              synonyms: ["DREB", "defensive boards"]
+
+          - name: steals
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: steals
+            description: Steals.
+            ai_context:
+              synonyms: ["STL"]
+
+          - name: blocks
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: blocks
+            description: Blocks.
+            ai_context:
+              synonyms: ["BLK", "rejections", "swats"]
+
+          - name: turnovers
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: turnovers
+            description: Turnovers.
+            ai_context:
+              synonyms: ["TOV", "TO", "giveaways"]
+
+          - name: plusMinusPoints
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: plusMinusPoints
+            description: Plus/minus while on court. Positive = team outscored opponents while this player was playing.
+            ai_context:
+              synonyms: ["+/-", "plus minus", "on-court differential"]
+
+          - name: fieldGoalsMade
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: fieldGoalsMade
+            description: Field goals made (all 2-point and 3-point shots).
+            ai_context:
+              synonyms: ["FGM", "makes"]
+
+          - name: fieldGoalsAttempted
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: fieldGoalsAttempted
+            description: Field goals attempted.
+            ai_context:
+              synonyms: ["FGA", "attempts", "shot attempts"]
+
+          - name: fieldGoalsPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: fieldGoalsPercentage
+            description: Field goal percentage (0.0 to 1.0).
+            ai_context:
+              synonyms: ["FG%", "FGP", "shooting percentage"]
+
+          - name: threePointersMade
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: threePointersMade
+            description: Three-pointers made.
+            ai_context:
+              synonyms: ["3PM", "threes made", "three-pointers"]
+
+          - name: threePointersAttempted
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: threePointersAttempted
+            description: Three-pointers attempted.
+            ai_context:
+              synonyms: ["3PA", "three-point attempts"]
+
+          - name: threePointersPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: threePointersPercentage
+            description: Three-point percentage (0.0 to 1.0).
+            ai_context:
+              synonyms: ["3P%", "three-point percentage"]
+
+          - name: freeThrowsMade
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: freeThrowsMade
+            description: Free throws made.
+            ai_context:
+              synonyms: ["FTM", "free throws"]
+
+          - name: freeThrowsAttempted
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: freeThrowsAttempted
+            description: Free throws attempted.
+            ai_context:
+              synonyms: ["FTA", "free throw attempts"]
+
+          - name: freeThrowsPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: freeThrowsPercentage
+            description: Free throw percentage (0.0 to 1.0).
+            ai_context:
+              synonyms: ["FT%", "free throw percentage"]
+
+          - name: startingPosition
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: startingPosition
+            description: Position the player started at (e.g. 'G', 'F', 'C'). NULL if player did not start.
+            ai_context:
+              synonyms: ["starter", "starting lineup", "position started"]
+
+          - name: comment
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: comment
+            description: >
+              Injury or roster status notes. Non-null when a player did not
+              dress (e.g. 'DNP - Coach Decision', 'NWT - Illness', 'DND -
+              Rest'). Rows with non-null comment typically have zero stats.
+            ai_context:
+              synonyms: ["DNP", "did not play", "injury note", "status"]
+
+          - name: playerteamId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: playerteamId
+            description: teamId of the player's team. Joins to team_histories.teamId.
+            ai_context:
+              synonyms: ["team id", "player's team"]
+
+      # -----------------------------------------------------------------------
+      - name: team_stats
+        source: team_stats.default.team_stats
+        primary_key: [teamId, gameId]
+        description: >
+          Team-level traditional box scores for every NBA game since 1947. One
+          row per team per game (two rows per game). Includes traditional stats
+          plus situational breakdowns: points by quarter, bench points, fast
+          break points, biggest lead, and cumulative season record.
+        ai_context:
+          synonyms:
+            - "team box scores"
+            - "team game log"
+            - "team stats"
+          instructions: >
+            teamId joins to team_histories.teamId. gameId joins to games.gameId.
+            win = 1 if this team won, 0 if lost. home = 1 if home team, 0 if
+            away. teamScore = this team's final score; opponentScore = opponent's
+            final score. seasonWins and seasonLosses are the cumulative record
+            entering this game (not including this result). For each gameId
+            there are always two rows — one per team.
+
+        fields:
+          - name: teamId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: teamId
+            description: Stable team franchise identifier. Joins to team_histories.teamId.
+            ai_context:
+              synonyms: ["team id", "franchise id"]
+
+          - name: teamScore
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: teamScore
+            description: This team's final score for the game.
+            ai_context:
+              synonyms: ["score", "team points", "final score"]
+
+          - name: opponentScore
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: opponentScore
+            description: Opponent's final score.
+            ai_context:
+              synonyms: ["opponent points", "other team's score"]
+
+          - name: q1Points
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: q1Points
+            description: Points scored in the first quarter.
+            ai_context:
+              synonyms: ["first quarter", "Q1"]
+
+          - name: q2Points
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: q2Points
+            description: Points scored in the second quarter.
+            ai_context:
+              synonyms: ["second quarter", "Q2"]
+
+          - name: q3Points
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: q3Points
+            description: Points scored in the third quarter.
+            ai_context:
+              synonyms: ["third quarter", "Q3"]
+
+          - name: q4Points
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: q4Points
+            description: Points scored in the fourth quarter.
+            ai_context:
+              synonyms: ["fourth quarter", "Q4", "fourth quarter points"]
+
+          - name: ot1Points
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: ot1Points
+            description: Points scored in the first overtime period. 0 if no overtime.
+            ai_context:
+              synonyms: ["overtime", "OT points"]
+
+          - name: benchPoints
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: benchPoints
+            description: Points scored by bench (non-starting) players.
+            ai_context:
+              synonyms: ["bench scoring", "reserve points", "bench unit"]
+
+          - name: biggestLead
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: biggestLead
+            description: Maximum point lead held by this team during the game.
+            ai_context:
+              synonyms: ["largest lead", "biggest advantage"]
+
+          - name: biggestScoringRun
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: biggestScoringRun
+            description: Longest consecutive scoring run by this team during the game.
+            ai_context:
+              synonyms: ["longest run", "scoring run"]
+
+          - name: pointsFastBreak
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: pointsFastBreak
+            description: Points scored in transition (fast break).
+            ai_context:
+              synonyms: ["fast break points", "transition points"]
+
+          - name: pointsInThePaint
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: pointsInThePaint
+            description: Points scored in the paint (restricted area and lane).
+            ai_context:
+              synonyms: ["paint points", "inside scoring", "points in paint"]
+
+          - name: pointsSecondChance
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: pointsSecondChance
+            description: Points scored off offensive rebounds (second-chance opportunities).
+            ai_context:
+              synonyms: ["second chance points", "offensive rebound points"]
+
+          - name: seasonWins
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: seasonWins
+            description: Team's cumulative wins in the season at the time of this game.
+            ai_context:
+              synonyms: ["wins", "season record wins"]
+
+          - name: seasonLosses
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: seasonLosses
+            description: Team's cumulative losses in the season at the time of this game.
+            ai_context:
+              synonyms: ["losses", "season record losses"]
+
+      # -----------------------------------------------------------------------
+      - name: player_stats_ext
+        source: player_stats_ext.default.player_stats_ext
+        primary_key: [personId, gameId]
+        description: >
+          Advanced per-game stats for every player since ~1996. A strict
+          superset of player_stats — all traditional columns are present plus
+          100+ advanced metrics per game. Join on (personId, gameId) to
+          combine with player_stats. Use this table for efficiency metrics
+          and advanced analysis; use player_stats for broader historical
+          coverage.
+        ai_context:
+          synonyms:
+            - "advanced player stats"
+            - "advanced box scores"
+            - "player efficiency"
+          instructions: >
+            personId + gameId is the join key to player_stats. Both
+            offensiveRating and estimatedOffensiveRating are present; prefer
+            offensiveRating (official nba.com calculation) when non-null.
+            trueShootingPercentage = points / (2 * (FGA + 0.44 * FTA)).
+            usagePercentage = share of team plays used by this player while on
+            court. pace = estimated possessions per 48 minutes.
+            playerImpactEstimate (PIE) measures overall contribution as a
+            fraction of total game activity — higher is better, league average
+            ~10%.
+
+        fields:
+          - name: offensiveRating
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: offensiveRating
+            description: Points scored per 100 individual possessions. Higher is better.
+            ai_context:
+              synonyms: ["ORTG", "offensive rating", "points per 100 possessions"]
+
+          - name: defensiveRating
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: defensiveRating
+            description: Points allowed per 100 individual possessions. Lower is better.
+            ai_context:
+              synonyms: ["DRTG", "defensive rating"]
+
+          - name: netRating
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: netRating
+            description: offensiveRating minus defensiveRating. Positive = net positive impact.
+            ai_context:
+              synonyms: ["NRTG", "net rating", "net impact"]
+
+          - name: trueShootingPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: trueShootingPercentage
+            description: >
+              True shooting % — accounts for 2s, 3s, and free throws.
+              TS% = points / (2 * (FGA + 0.44 * FTA)). Best single
+              measure of scoring efficiency.
+            ai_context:
+              synonyms: ["TS%", "true shooting", "shooting efficiency"]
+
+          - name: effectiveFieldGoalPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: effectiveFieldGoalPercentage
+            description: >
+              Effective FG% — weights 3-pointers as 1.5x field goals.
+              eFG% = (FGM + 0.5 * 3PM) / FGA. Does not include free throws.
+            ai_context:
+              synonyms: ["eFG%", "effective field goal percentage"]
+
+          - name: usagePercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: usagePercentage
+            description: >
+              Percentage of team plays (possessions ending in FGA, FTA, or TO)
+              used by this player while on the floor. 20% = league average.
+            ai_context:
+              synonyms: ["USG%", "usage rate", "usage", "ball dominance"]
+
+          - name: assistPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: assistPercentage
+            description: Percentage of teammate field goals assisted by this player while on the floor.
+            ai_context:
+              synonyms: ["AST%", "assist rate", "playmaking rate"]
+
+          - name: offensiveReboundPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: offensiveReboundPercentage
+            description: Percentage of available offensive rebounds grabbed by this player while on the floor.
+            ai_context:
+              synonyms: ["OREB%", "offensive rebound rate"]
+
+          - name: defensiveReboundPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: defensiveReboundPercentage
+            description: Percentage of available defensive rebounds grabbed by this player while on the floor.
+            ai_context:
+              synonyms: ["DREB%", "defensive rebound rate"]
+
+          - name: reboundPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: reboundPercentage
+            description: Percentage of available total rebounds grabbed while on the floor.
+            ai_context:
+              synonyms: ["REB%", "total rebound rate"]
+
+          - name: pace
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: pace
+            description: Estimated possessions per 48 minutes for this player's game. Higher = faster pace.
+            ai_context:
+              synonyms: ["game pace", "possessions per 48"]
+
+          - name: playerImpactEstimate
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: playerImpactEstimate
+            description: >
+              Player Impact Estimate (PIE) — fraction of total game activity
+              (points, rebounds, assists, steals, blocks, turnovers) accounted
+              for by this player. League average ~10%. Higher is better.
+            ai_context:
+              synonyms: ["PIE", "player impact", "overall contribution"]
+
+          - name: assistToTurnoverRatio
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: assistToTurnoverRatio
+            description: Assists divided by turnovers. Higher = better ball security while creating.
+            ai_context:
+              synonyms: ["AST/TO", "assist to turnover"]
+
+          - name: doubleDouble
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: doubleDouble
+            description: 1 if the player recorded a double-double (10+ in two stat categories).
+            ai_context:
+              synonyms: ["double double", "DD"]
+
+          - name: tripleDouble
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: tripleDouble
+            description: 1 if the player recorded a triple-double (10+ in three stat categories).
+            ai_context:
+              synonyms: ["triple double", "TD"]
+
+      # -----------------------------------------------------------------------
+      - name: team_stats_ext
+        source: team_stats_ext.default.team_stats_ext
+        primary_key: [teamId, gameId]
+        description: >
+          Advanced team-level box scores since ~1996. Superset of team_stats.
+          Adds efficiency ratings, pace, shooting quality metrics, and
+          opponent-mirrored defensive metrics per game.
+        ai_context:
+          synonyms:
+            - "advanced team stats"
+            - "team efficiency"
+            - "team ratings"
+          instructions: >
+            teamId + gameId joins to team_stats. offensiveRating and
+            defensiveRating are points per 100 possessions (team level).
+            netRating = offensiveRating - defensiveRating; positive is better.
+            freeThrowAttemptRate = FTA / FGA (how often team gets to the line).
+            opponentEffectiveFieldGoalPercentage, opponentTurnoverPercentage,
+            opponentOffensiveReboundPercentage, and opponentFreeThrowAttemptRate
+            are the "four factors" for defensive evaluation.
+
+        fields:
+          - name: offensiveRating
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: offensiveRating
+            description: Team's points scored per 100 possessions in this game.
+            ai_context:
+              synonyms: ["ORTG team", "team offensive rating"]
+
+          - name: defensiveRating
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: defensiveRating
+            description: Points allowed per 100 possessions in this game. Lower is better.
+            ai_context:
+              synonyms: ["DRTG team", "team defensive rating"]
+
+          - name: netRating
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: netRating
+            description: offensiveRating minus defensiveRating for this game. Positive = dominant performance.
+            ai_context:
+              synonyms: ["team net rating", "point differential per 100"]
+
+          - name: pace
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: pace
+            description: Estimated possessions per 48 minutes for this game.
+            ai_context:
+              synonyms: ["game pace", "tempo", "possessions per game"]
+
+          - name: effectiveFieldGoalPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: effectiveFieldGoalPercentage
+            description: Team's eFG% this game. Weights 3-pointers 1.5x.
+            ai_context:
+              synonyms: ["eFG% team", "team effective FG%"]
+
+          - name: trueShootingPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: trueShootingPercentage
+            description: Team's TS% this game — accounts for 2s, 3s, and free throws.
+            ai_context:
+              synonyms: ["TS% team", "team true shooting"]
+
+          - name: freeThrowAttemptRate
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: freeThrowAttemptRate
+            description: FTA / FGA. Measures how often the team draws fouls relative to shot attempts.
+            ai_context:
+              synonyms: ["FTR", "free throw rate", "getting to the line"]
+
+          - name: opponentEffectiveFieldGoalPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: opponentEffectiveFieldGoalPercentage
+            description: Opponent's eFG% this game. Lower = better defense on shot quality.
+            ai_context:
+              synonyms: ["opponent eFG%", "defensive eFG%", "shot quality allowed"]
+
+          - name: opponentTurnoverPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: opponentTurnoverPercentage
+            description: Opponent's turnover rate (turnovers per 100 possessions). Higher = better defense.
+            ai_context:
+              synonyms: ["opponent TOV%", "turnovers forced rate", "defensive pressure"]
+
+          - name: opponentOffensiveReboundPercentage
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: opponentOffensiveReboundPercentage
+            description: Opponent's offensive rebound rate. Lower = better defensive rebounding.
+            ai_context:
+              synonyms: ["opponent OREB%", "defensive rebounding quality"]
+
+          - name: opponentFreeThrowAttemptRate
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: opponentFreeThrowAttemptRate
+            description: Opponent's FTA/FGA. Higher = this team fouled more.
+            ai_context:
+              synonyms: ["fouls drawn rate", "opponent FTR"]
+
+      # -----------------------------------------------------------------------
+      - name: pbp
+        source: pbp.default.pbp
+        primary_key: [gameId, orderNumber]
+        description: >
+          Play-by-play events for nearly every game since 1996 (18.7M rows,
+          one per event). Covers shots, free throws, rebounds, turnovers,
+          fouls, substitutions, timeouts, and more. Includes shot location
+          coordinates, running score, and player references for assists,
+          blocks, and steals.
+        ai_context:
+          synonyms:
+            - "play by play"
+            - "plays"
+            - "shot log"
+            - "event log"
+          instructions: >
+            gameId joins to games.gameId. personId joins to players.personId
+            (the primary actor in the event). teamTricode is the 3-letter
+            abbreviation for the acting team.
+
+            ACTION TYPE NORMALIZATION: actionType has two encodings depending
+            on data era. Use TRIM(LOWER(actionType)) to normalize. Unified
+            values after normalization: '2pt', '3pt', 'freethrow', 'rebound',
+            'turnover', 'foul', 'block', 'steal', 'substitution', 'timeout',
+            'violation', 'jumpball', 'period', 'game', 'instantreplay',
+            'stoppage', 'ejection', 'heave', 'memo'. For shot analysis,
+            prefer isFieldGoal = TRUE over filtering on actionType.
+
+            SHOT EVENTS: isFieldGoal = TRUE for all field goal attempts.
+            shotResult = 'Made' or 'Missed'. shotValue = 2 or 3 (point value).
+            shotDistance = distance in feet. x, y = shot coordinates (court
+            location). area and areaDetail describe court zones.
+
+            GAME CLOCK: clock format is ISO 8601 duration, e.g. 'PT11M23.00S'.
+            period 1-4 = regulation quarters; period 5+ = overtime.
+            periodType = 'REGULAR' for Q1-Q4, 'OVERTIME' for OT periods.
+
+            SCORE: scoreHome and scoreAway = cumulative score for home/away
+            teams after this event.
+
+            SECONDARY PLAYERS: assistPersonId = player who made the assist;
+            blockPersonId = player who blocked the shot; stealPersonId = player
+            who recorded the steal. Each joins to players.personId.
+
+        fields:
+          - name: gameId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: gameId
+            description: Game identifier. Joins to games.gameId.
+            ai_context:
+              synonyms: ["game id"]
+
+          - name: period
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: period
+            description: "Period number: 1-4 = regulation quarters; 5+ = overtime periods."
+            ai_context:
+              synonyms: ["quarter", "Q1 Q2 Q3 Q4", "overtime period"]
+
+          - name: periodType
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: periodType
+            description: "'REGULAR' for regulation periods; 'OVERTIME' for OT."
+            ai_context:
+              synonyms: ["regulation", "overtime"]
+
+          - name: clock
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: clock
+            description: >
+              Game clock at time of event in ISO 8601 format (e.g. 'PT11M23.00S').
+              Parse with string functions: minutes = CAST(REGEXP_EXTRACT(clock, 'PT(\d+)M') AS INT).
+            ai_context:
+              synonyms: ["game clock", "time remaining", "time of event"]
+
+          - name: actionType
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: actionType
+            description: >
+              Event category. Use TRIM(LOWER(actionType)) to normalize across
+              data eras. Key values: '2pt', '3pt', 'freethrow', 'rebound',
+              'turnover', 'foul', 'block', 'steal', 'substitution', 'timeout'.
+            ai_context:
+              synonyms: ["event type", "play type", "action"]
+
+          - name: description
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: description
+            description: Human-readable play description.
+            ai_context:
+              synonyms: ["play description", "event description"]
+
+          - name: personId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: personId
+            description: Primary actor in this event. Joins to players.personId.
+            ai_context:
+              synonyms: ["player id", "actor"]
+
+          - name: playerFullName
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: playerFullName
+            description: Full name of the primary actor.
+            ai_context:
+              synonyms: ["player name", "actor name"]
+
+          - name: teamTricode
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: teamTricode
+            description: 3-letter abbreviation of the acting team (e.g. 'LAL', 'GSW').
+            ai_context:
+              synonyms: ["team abbreviation", "team code"]
+
+          - name: isFieldGoal
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: isFieldGoal
+            description: TRUE for all field goal attempts (made or missed). Most reliable filter for shot events.
+            ai_context:
+              synonyms: ["shot attempt", "field goal attempt"]
+
+          - name: shotResult
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: shotResult
+            description: "'Made' or 'Missed' for shot events. NULL for non-shot events."
+            ai_context:
+              synonyms: ["made shot", "missed shot", "shot outcome"]
+
+          - name: shotDistance
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: shotDistance
+            description: Shot distance in feet. NULL for non-shot events.
+            ai_context:
+              synonyms: ["shot range", "distance", "feet from basket"]
+
+          - name: shotValue
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: shotValue
+            description: "Point value of the shot attempt: 2 for two-point attempts, 3 for three-point attempts."
+            ai_context:
+              synonyms: ["two pointer", "three pointer", "shot type"]
+
+          - name: scoreHome
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: scoreHome
+            description: Cumulative home team score after this event.
+            ai_context:
+              synonyms: ["home score", "running home total"]
+
+          - name: scoreAway
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: scoreAway
+            description: Cumulative away team score after this event.
+            ai_context:
+              synonyms: ["away score", "running away total"]
+
+          - name: x
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: x
+            description: Shot X coordinate on the court. Used with y for shot chart analysis.
+            ai_context:
+              synonyms: ["shot x", "court x", "shot location x"]
+
+          - name: "y"
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: "y"
+            description: Shot Y coordinate on the court.
+            ai_context:
+              synonyms: ["shot y", "court y", "shot location y"]
+
+          - name: area
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: area
+            description: Court zone for the shot (e.g. 'Left Side', 'Right Side Center', 'Above the Break 3').
+            ai_context:
+              synonyms: ["shot zone", "court zone", "shot area"]
+
+          - name: assistPersonId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: assistPersonId
+            description: personId of the player who recorded the assist. Joins to players.personId.
+            ai_context:
+              synonyms: ["assist player", "passer id"]
+
+          - name: blockPersonId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: blockPersonId
+            description: personId of the player who blocked the shot. Joins to players.personId.
+            ai_context:
+              synonyms: ["blocker id", "block player"]
+
+          - name: stealPersonId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: stealPersonId
+            description: personId of the player who recorded the steal. Joins to players.personId.
+            ai_context:
+              synonyms: ["stealer id", "steal player"]
+
+      # -----------------------------------------------------------------------
+      - name: games
+        source: games.default.games
+        primary_key: [gameId]
+        description: >
+          One row per NBA game from 1946 to present (73,000+ games). Provides
+          game-level metadata: date, teams, final scores, winner, arena,
+          attendance, officials, and game type. The primary join table for
+          enriching box score and play-by-play data with game context.
+        ai_context:
+          synonyms:
+            - "game results"
+            - "game schedule"
+            - "scores"
+            - "win loss record"
+            - "game metadata"
+          instructions: >
+            gameId joins to player_stats.gameId, team_stats.gameId, and
+            pbp.gameId. hometeamId and awayteamId join to team_histories.teamId.
+            winner = teamId of the winning team (integer, not a string like
+            'home' or 'away'). gameType values: 'Regular Season', 'Playoffs',
+            'Play-in Tournament', 'All-Star Game', 'Preseason', 'Emirates NBA Cup'.
+            Always filter WHERE gameType = 'Regular Season' unless the question
+            involves playoffs or other game types.
+
+        fields:
+          - name: gameId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: gameId
+            description: Primary game key. Joins to player_stats, team_stats, pbp, and schedule tables.
+            ai_context:
+              synonyms: ["game id", "game key"]
+
+          - name: gameDate
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: gameDate
+            description: Date and time of the game (EST). Use for season filtering.
+            dimension:
+              is_time: true
+            ai_context:
+              synonyms: ["date", "game date", "season"]
+
+          - name: gameType
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: gameType
+            description: >
+              Type of game: 'Regular Season', 'Playoffs', 'Play-in Tournament',
+              'All-Star Game', 'Preseason', 'Emirates NBA Cup'. Filter WHERE
+              gameType = 'Regular Season' for standard analysis.
+            ai_context:
+              synonyms: ["regular season", "playoffs", "game category", "season type"]
+
+          - name: hometeamId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: hometeamId
+            description: teamId of the home team. Joins to team_histories.teamId.
+            ai_context:
+              synonyms: ["home team id", "host team"]
+
+          - name: awayteamId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: awayteamId
+            description: teamId of the visiting team. Joins to team_histories.teamId.
+            ai_context:
+              synonyms: ["away team id", "visitor team", "road team"]
+
+          - name: homeScore
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: homeScore
+            description: Final score for the home team.
+            ai_context:
+              synonyms: ["home points", "home final"]
+
+          - name: awayScore
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: awayScore
+            description: Final score for the visiting team.
+            ai_context:
+              synonyms: ["away points", "visitor score", "road score"]
+
+          - name: winner
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: winner
+            description: >
+              teamId of the winning team (integer, not 'home'/'away').
+              Join to team_histories.teamId to get the winner's name.
+            ai_context:
+              synonyms: ["winning team", "winner id", "who won"]
+
+          - name: attendance
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: attendance
+            description: Game attendance (crowd size). NULL for older records.
+            ai_context:
+              synonyms: ["crowd", "fans", "arena attendance"]
+
+          - name: arenaName
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: arenaName
+            description: Name of the arena where the game was played.
+            ai_context:
+              synonyms: ["arena", "venue", "stadium"]
+
+      # -----------------------------------------------------------------------
+      - name: players
+        source: players.default.players
+        primary_key: [personId]
+        description: >
+          Biographical information for nearly every NBA player. One row per
+          player. Contains physical attributes, draft information, career span,
+          and position flags. Primary lookup table for player identity and
+          attributes.
+        ai_context:
+          synonyms:
+            - "player info"
+            - "player profile"
+            - "player biography"
+            - "player lookup"
+            - "roster"
+          instructions: >
+            personId is the primary key — joins to player_stats.personId,
+            player_stats_ext.personId, and pbp.personId.
+            Full name = firstName || ' ' || lastName.
+            heightInches = total height in inches (82 = 6'10" = 6 feet 10 inches).
+            Position is represented by three separate flag columns: guard,
+            forward, center (each 1 or 0). A player may have multiple flags.
+            draftNumber = overall pick number (1 = first overall).
+            fromYear and toYear define the player's career span.
+            toYear = current year or near-present for active players.
+
+        fields:
+          - name: personId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: personId
+            description: Primary player identifier. Joins to player_stats, player_stats_ext, and pbp.
+            ai_context:
+              synonyms: ["player id", "player key"]
+
+          - name: firstName
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: firstName
+            description: Player's first name.
+            ai_context:
+              synonyms: ["first name", "given name"]
+
+          - name: lastName
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: lastName
+            description: Player's last name. Use firstName || ' ' || lastName for full name.
+            ai_context:
+              synonyms: ["last name", "surname"]
+
+          - name: birthDate
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: birthDate
+            description: Player's date of birth. Use to calculate age.
+            dimension:
+              is_time: true
+            ai_context:
+              synonyms: ["birthday", "date of birth", "age"]
+
+          - name: heightInches
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: heightInches
+            description: >
+              Height in total inches. E.g. 82 = 6'10". Convert: feet =
+              heightInches / 12, remaining inches = heightInches % 12.
+            ai_context:
+              synonyms: ["height", "tall", "size"]
+
+          - name: bodyWeightLbs
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: bodyWeightLbs
+            description: Player's weight in pounds.
+            ai_context:
+              synonyms: ["weight", "lbs", "pounds"]
+
+          - name: guard
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: guard
+            description: "1 if the player is classified as a guard (PG or SG), 0 otherwise."
+            ai_context:
+              synonyms: ["point guard", "shooting guard", "PG", "SG", "backcourt"]
+
+          - name: forward
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: forward
+            description: "1 if the player is classified as a forward (SF or PF), 0 otherwise."
+            ai_context:
+              synonyms: ["small forward", "power forward", "SF", "PF", "wing"]
+
+          - name: center
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: center
+            description: "1 if the player is classified as a center, 0 otherwise."
+            ai_context:
+              synonyms: ["C", "big man", "five", "pivot"]
+
+          - name: country
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: country
+            description: Player's country of origin.
+            ai_context:
+              synonyms: ["nationality", "international", "country of origin"]
+
+          - name: school
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: school
+            description: College or university attended. NULL for international players or prep-to-pro.
+            ai_context:
+              synonyms: ["college", "university", "NCAA"]
+
+          - name: draftYear
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: draftYear
+            description: Year the player was drafted. NULL for undrafted players.
+            ai_context:
+              synonyms: ["draft year", "draft class"]
+
+          - name: draftRound
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: draftRound
+            description: Round in which the player was drafted (1 or 2). NULL if undrafted.
+            ai_context:
+              synonyms: ["draft round", "first round", "second round"]
+
+          - name: draftNumber
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: draftNumber
+            description: Overall pick number (1 = first overall). NULL if undrafted.
+            ai_context:
+              synonyms: ["pick number", "overall pick", "draft position"]
+
+          - name: fromYear
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: fromYear
+            description: First season year the player appeared in the NBA.
+            ai_context:
+              synonyms: ["rookie year", "career start", "first season"]
+
+          - name: toYear
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: toYear
+            description: Last season year the player appeared. Near-present value for active players.
+            ai_context:
+              synonyms: ["last season", "career end", "retirement year"]
+
+      # -----------------------------------------------------------------------
+      - name: team_histories
+        source: team_histories.default.team_histories
+        primary_key: [teamId, seasonFounded]
+        description: >
+          Historical record of every NBA franchise identity. One row per
+          team name/city era — the same teamId appears multiple times as
+          franchises moved, renamed, or rebranded. Essential for resolving
+          historical team names and mapping legacy abbreviations.
+        ai_context:
+          synonyms:
+            - "team names"
+            - "franchise history"
+            - "team abbreviations"
+            - "team lookup"
+            - "historical teams"
+          instructions: >
+            teamId is stable across all name changes and joins to
+            player_stats.playerteamId, team_stats.teamId, team_stats_ext.teamId,
+            games.hometeamId, and games.awayteamId.
+            For the current franchise name: WHERE seasonActiveTill = 2100.
+            teamAbbrev has trailing spaces — always use TRIM(teamAbbrev).
+            league = 'BAA' for pre-1950 Basketball Association of America
+            seasons; 'NBA' for all subsequent seasons.
+            seasonFounded and seasonActiveTill are season start years (e.g.
+            1968 = the 1968-69 season).
+
+        fields:
+          - name: teamId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: teamId
+            description: Stable franchise identifier, consistent across all name/city changes.
+            ai_context:
+              synonyms: ["franchise id", "team id"]
+
+          - name: teamCity
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: teamCity
+            description: City name for this franchise era.
+            ai_context:
+              synonyms: ["city", "market", "location"]
+
+          - name: teamName
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: teamName
+            description: Team nickname for this franchise era (e.g. 'Lakers', 'Hawks').
+            ai_context:
+              synonyms: ["team nickname", "franchise name", "team name"]
+
+          - name: teamAbbrev
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: TRIM(teamAbbrev)
+            description: 3-letter team abbreviation. Raw values have trailing spaces — this expression already applies TRIM().
+            ai_context:
+              synonyms: ["abbreviation", "team code", "tricode"]
+
+          - name: seasonFounded
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: seasonFounded
+            description: Season year this team identity was established (e.g. 1968 = 1968-69 season).
+            ai_context:
+              synonyms: ["founded", "started", "era start"]
+
+          - name: seasonActiveTill
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: seasonActiveTill
+            description: >
+              Last season year this identity was active. 2100 = currently active.
+              Filter WHERE seasonActiveTill = 2100 to get current team names only.
+            ai_context:
+              synonyms: ["active until", "last season", "current team"]
+
+          - name: league
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: league
+            description: "'BAA' for pre-1950 Basketball Association of America; 'NBA' for all later seasons."
+            ai_context:
+              synonyms: ["basketball association of america", "BAA", "NBA history"]
+
+      # -----------------------------------------------------------------------
+      - name: schedule_24_25
+        source: schedule_24_25.default.schedule_24_25
+        primary_key: [gameId]
+        description: >
+          Full 2024-25 NBA season schedule. One row per game with arena, date,
+          and team IDs. Does not include scores — join to games on gameId for
+          results. Note: team ID columns are hometeamId/awayteamId (lowercase 't').
+        ai_context:
+          synonyms:
+            - "2024-25 schedule"
+            - "this season schedule"
+            - "current season schedule"
+          instructions: >
+            hometeamId and awayteamId join to team_histories.teamId.
+            For scores, join to games.gameId. gameDateTimeEst is the tip-off
+            time in Eastern Time. weekNumber = NBA calendar week.
+
+        fields:
+          - name: gameId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: gameId
+            description: Game identifier. Joins to games.gameId for results.
+            ai_context:
+              synonyms: ["game id"]
+
+          - name: gameDateTimeEst
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: gameDateTimeEst
+            description: Scheduled tip-off date and time (Eastern Time).
+            dimension:
+              is_time: true
+            ai_context:
+              synonyms: ["tip off time", "game time", "scheduled time"]
+
+          - name: hometeamId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: hometeamId
+            description: Home team's teamId. Joins to team_histories.teamId.
+            ai_context:
+              synonyms: ["home team", "host team id"]
+
+          - name: awayteamId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: awayteamId
+            description: Away team's teamId. Joins to team_histories.teamId.
+            ai_context:
+              synonyms: ["away team", "visitor team id", "road team id"]
+
+          - name: arenaName
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: arenaName
+            description: Arena where the game is played.
+            ai_context:
+              synonyms: ["venue", "arena"]
+
+      # -----------------------------------------------------------------------
+      - name: schedule_25_26
+        source: schedule_25_26.default.schedule_25_26
+        primary_key: [gameId]
+        description: >
+          Full 2025-26 NBA season schedule. One row per game. Does not include
+          scores — join to games on gameId for results once played. Note: team
+          ID columns are homeTeamId/awayTeamId (uppercase 'T'), differing from
+          schedule_24_25.
+        ai_context:
+          synonyms:
+            - "2025-26 schedule"
+            - "next season schedule"
+            - "upcoming schedule"
+          instructions: >
+            homeTeamId and awayTeamId join to team_histories.teamId (note
+            uppercase 'T' — different from schedule_24_25 which uses lowercase
+            't'). Join to games.gameId for results. gameDateTimeEst is EST
+            tip-off time.
+
+        fields:
+          - name: gameId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: gameId
+            description: Game identifier. Joins to games.gameId.
+            ai_context:
+              synonyms: ["game id"]
+
+          - name: gameDateTimeEst
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: gameDateTimeEst
+            description: Scheduled tip-off date and time (Eastern Time).
+            dimension:
+              is_time: true
+            ai_context:
+              synonyms: ["tip off time", "game time", "scheduled time"]
+
+          - name: homeTeamId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: homeTeamId
+            description: Home team's teamId. Joins to team_histories.teamId. Note uppercase 'T' vs schedule_24_25.
+            ai_context:
+              synonyms: ["home team", "host team id"]
+
+          - name: awayTeamId
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: awayTeamId
+            description: Away team's teamId. Joins to team_histories.teamId. Note uppercase 'T' vs schedule_24_25.
+            ai_context:
+              synonyms: ["away team", "visitor team id", "road team id"]
+
+          - name: homeTeamName
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: homeTeamName
+            description: Home team name (already resolved — no join needed for display).
+            ai_context:
+              synonyms: ["home team name"]
+
+          - name: awayTeamName
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: awayTeamName
+            description: Away team name (already resolved — no join needed for display).
+            ai_context:
+              synonyms: ["away team name", "visitor name"]
+
+    # -------------------------------------------------------------------------
+    relationships:
+
+      - name: player_stats_to_players
+        from: player_stats
+        to: players
+        from_columns: [personId]
+        to_columns: [personId]
+
+      - name: player_stats_to_games
+        from: player_stats
+        to: games
+        from_columns: [gameId]
+        to_columns: [gameId]
+
+      - name: player_stats_to_team_histories
+        from: player_stats
+        to: team_histories
+        from_columns: [playerteamId]
+        to_columns: [teamId]
+
+      - name: player_stats_ext_to_players
+        from: player_stats_ext
+        to: players
+        from_columns: [personId]
+        to_columns: [personId]
+
+      - name: player_stats_ext_to_games
+        from: player_stats_ext
+        to: games
+        from_columns: [gameId]
+        to_columns: [gameId]
+
+      - name: player_stats_ext_to_player_stats
+        from: player_stats_ext
+        to: player_stats
+        from_columns: [personId, gameId]
+        to_columns: [personId, gameId]
+
+      - name: team_stats_to_games
+        from: team_stats
+        to: games
+        from_columns: [gameId]
+        to_columns: [gameId]
+
+      - name: team_stats_to_team_histories
+        from: team_stats
+        to: team_histories
+        from_columns: [teamId]
+        to_columns: [teamId]
+
+      - name: team_stats_ext_to_games
+        from: team_stats_ext
+        to: games
+        from_columns: [gameId]
+        to_columns: [gameId]
+
+      - name: team_stats_ext_to_team_histories
+        from: team_stats_ext
+        to: team_histories
+        from_columns: [teamId]
+        to_columns: [teamId]
+
+      - name: team_stats_ext_to_team_stats
+        from: team_stats_ext
+        to: team_stats
+        from_columns: [teamId, gameId]
+        to_columns: [teamId, gameId]
+
+      - name: pbp_to_games
+        from: pbp
+        to: games
+        from_columns: [gameId]
+        to_columns: [gameId]
+
+      - name: pbp_to_players_actor
+        from: pbp
+        to: players
+        from_columns: [personId]
+        to_columns: [personId]
+
+      - name: pbp_to_players_assist
+        from: pbp
+        to: players
+        from_columns: [assistPersonId]
+        to_columns: [personId]
+
+      - name: pbp_to_players_block
+        from: pbp
+        to: players
+        from_columns: [blockPersonId]
+        to_columns: [personId]
+
+      - name: pbp_to_players_steal
+        from: pbp
+        to: players
+        from_columns: [stealPersonId]
+        to_columns: [personId]
+
+      - name: games_to_team_histories_home
+        from: games
+        to: team_histories
+        from_columns: [hometeamId]
+        to_columns: [teamId]
+
+      - name: games_to_team_histories_away
+        from: games
+        to: team_histories
+        from_columns: [awayteamId]
+        to_columns: [teamId]
+
+      - name: games_to_team_histories_winner
+        from: games
+        to: team_histories
+        from_columns: [winner]
+        to_columns: [teamId]
+
+      - name: schedule_24_25_to_games
+        from: schedule_24_25
+        to: games
+        from_columns: [gameId]
+        to_columns: [gameId]
+
+      - name: schedule_24_25_to_team_histories_home
+        from: schedule_24_25
+        to: team_histories
+        from_columns: [hometeamId]
+        to_columns: [teamId]
+
+      - name: schedule_24_25_to_team_histories_away
+        from: schedule_24_25
+        to: team_histories
+        from_columns: [awayteamId]
+        to_columns: [teamId]
+
+      - name: schedule_25_26_to_games
+        from: schedule_25_26
+        to: games
+        from_columns: [gameId]
+        to_columns: [gameId]
+
+      - name: schedule_25_26_to_team_histories_home
+        from: schedule_25_26
+        to: team_histories
+        from_columns: [homeTeamId]
+        to_columns: [teamId]
+
+      - name: schedule_25_26_to_team_histories_away
+        from: schedule_25_26
+        to: team_histories
+        from_columns: [awayTeamId]
+        to_columns: [teamId]
